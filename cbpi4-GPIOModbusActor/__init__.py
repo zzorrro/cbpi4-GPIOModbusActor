@@ -1,53 +1,27 @@
 import asyncio
 import builtins
-import json
+import inspect
 import logging
+import math
 import os
 import threading
 import time
-from unittest.mock import MagicMock, patch
 from cbpi.api import CBPiActor, Property, parameters, action
 
 logger = logging.getLogger(__name__)
-
-# БЕЗОПАСНАЯ ЗАГЛУШКА ДЛЯ WINDOWS
-try:
-    import RPi.GPIO as GPIO
-except Exception:
-    logger.warning("Failed to load RPi.GPIO. Using Mock instead (Windows test mode)")
-    MockRPi = MagicMock()
-    modules = {"RPi": MockRPi, "RPi.GPIO": MockRPi.GPIO}
-    patcher = patch.dict("sys.modules", modules)
-    patcher.start()
-    import RPi.GPIO as GPIO
-
-GPIO.setwarnings(False)
-
-if GPIO.getmode() is None:
-    GPIO.setmode(GPIO.BCM)
-
 try:
     from pymodbus.client import ModbusSerialClient
 except ImportError:
-    logger.error("pymodbus not installed. Run: pipx runpip cbpi4 install pymodbus pyserial")
     ModbusSerialClient = None
 
-
-POWER_FILE_NAME = "gpiomodbusactor_power.json"
-FIRST_START_POWER = 0   # мощность при самом первом запуске, %
-
-TIMEOUT = 0.5        # секунд ожидания ответа
-RETRIES = 0          # повторы запроса отключены
-RETRY_PAUSE = 5.0    # пауза между попытками периодической записи при потере связи
-REFRESH_SEC = 2      # период повторной записи нужного значения
-
-# Общий реестр клиентов для ModbusActor и GPIOModbusActor
+TIMEOUT = 0.5
+RETRIES = 0
+RETRY_PAUSE = 5.0
+REFRESH_SEC = 2.0
 _buses = builtins.__dict__.setdefault("_zz_modbus_buses", {})
-
+_registry_lock = builtins.__dict__.setdefault("_zz_modbus_registry_lock", threading.RLock())
 
 class _Bus:
-    """Один клиент на serial-порт, все записи по очереди."""
-
     def __init__(self, port, baudrate):
         self.port = port
         self.baudrate = baudrate
@@ -57,257 +31,320 @@ class _Bus:
         self.retry_after = 0.0
         self.online = None
 
-    def _open(self):
+    def _disconnect(self):
         if self.client is not None:
             try:
                 self.client.close()
             except Exception:
-                pass
+                logger.exception("Modbus close failed: %s", self.port)
+            self.client = None
+
+    def _open(self):
+        self._disconnect()
         self.client = ModbusSerialClient(
             port=self.port, baudrate=self.baudrate, bytesize=8,
-            parity='N', stopbits=1, timeout=TIMEOUT, retries=RETRIES
-        )
+            parity="N", stopbits=1, timeout=TIMEOUT, retries=RETRIES)
         if not self.client.connect():
-            raise ConnectionError(f"cannot open {self.port}")
+            raise ConnectionError("cannot open " + self.port)
 
     def write(self, slave_id, register, value_fn, force):
-        """Синхронная запись, вызывается в потоке. value_fn вычисляется под блокировкой."""
         with self.lock:
             if not force and time.monotonic() < self.retry_after:
                 return False
-            value = value_fn()
             try:
+                value = value_fn()
+                if value is None:
+                    return False
                 if self.client is None or not self.client.connected:
                     self._open()
-                resp = self.client.write_register(register, value, device_id=slave_id)
-                if resp is None or resp.isError():
-                    raise IOError(f"bad response: {resp}")
-            except Exception as e:
+                params = inspect.signature(self.client.write_register).parameters
+                if "device_id" in params:
+                    key = "device_id"
+                elif "slave" in params:
+                    key = "slave"
+                elif "unit" in params:
+                    key = "unit"
+                else:
+                    raise RuntimeError("Unsupported pymodbus write_register signature")
+                response = self.client.write_register(register, value, **{key: slave_id})
+                if response is None or response.isError():
+                    raise IOError("bad response: " + str(response))
+            except Exception as exc:
                 self.retry_after = time.monotonic() + RETRY_PAUSE
                 if self.online is not False:
-                    logger.warning(f"Modbus {self.port}: no link ({e}). Normal if hardware is unplugged")
+                    logger.warning("Modbus %s: write failed: %s", self.port, exc)
                 self.online = False
+                self._disconnect()
                 return False
-            if self.online is False:
-                logger.warning(f"Modbus {self.port}: link restored")
+            if self.online is not True:
+                logger.warning("Modbus %s: communication OK", self.port)
             self.online = True
+            self.retry_after = 0.0
             return True
 
     def close(self):
         with self.lock:
-            if self.client is not None:
-                try:
-                    self.client.close()
-                except Exception:
-                    pass
-                self.client = None
-
+            self._disconnect()
 
 def _get_bus(port, baudrate):
-    bus = _buses.get(port)
-    if bus is None:
-        bus = _Bus(port, baudrate)
-        _buses[port] = bus
-    elif bus.baudrate != baudrate:
-        logger.warning(f"Modbus {port}: different baudrate {baudrate} ignored, using {bus.baudrate}")
-    bus.users += 1
-    return bus
-
+    port = os.path.realpath(os.path.expanduser(str(port).strip()))
+    with _registry_lock:
+        bus = _buses.get(port)
+        if bus is None:
+            bus = _Bus(port, baudrate)
+            _buses[port] = bus
+        elif bus.baudrate != baudrate:
+            raise ValueError("Conflicting baudrates for " + port)
+        bus.users += 1
+        return bus
 
 def _release_bus(bus):
-    bus.users -= 1
-    if bus.users <= 0:
-        bus.close()
-        if _buses.get(bus.port) is bus:
-            del _buses[bus.port]
-
+    with _registry_lock:
+        bus.users -= 1
+        if bus.users <= 0:
+            bus.close()
+            if _buses.get(bus.port) is bus:
+                del _buses[bus.port]
 
 def _clamp_power(value):
-    """Приводит значение к целому числу 0..100."""
-    try:
-        value = int(float(value))
-    except (TypeError, ValueError):
-        return FIRST_START_POWER
-    return max(0, min(100, value))
+    value = float(value)
+    if not math.isfinite(value):
+        raise ValueError("Power must be finite")
+    return max(0, min(100, int(value)))
 
+import json
+from pathlib import Path
+try:
+    import RPi.GPIO as GPIO
+except ImportError:
+    GPIO = None
+    logger.error("RPi.GPIO is unavailable: GPIO actor disabled (no mock)")
+
+POWER_FILE_NAME = "gpiomodbusactor_power.json"
 
 @parameters([
-    Property.Select(
-        label="GPIO",
-        options=[str(i) for i in range(2, 28)],
-        description="GPIO pin (BCM) for the Run/Stop relay (Direct dry contact)"
-    ),
-    Property.Text(label="Serial Port", configurable=True, default_value="/dev/ttyUSB0", description="Serial port (e.g., /dev/ttyUSB0)"),
-    Property.Number(label="Baudrate", configurable=True, default_value=4800, description="Baudrate (4800, 9600, 19200, etc.)"),
-    Property.Number(label="Slave ID", configurable=True, default_value=1, description="Modbus Slave ID (1-254)"),
-    Property.Number(label="Register Address", configurable=True, default_value=0, description="Register address for 0-10V output"),
-    Property.Number(label="Max Value", configurable=True, default_value=4095, description="Max value for 100% power (e.g., 4095)")
+    Property.Select(label="GPIO", options=[str(i) for i in range(2, 28)], description="BCM Run/Stop pin, HIGH=RUN"),
+    Property.Text(label="Serial Port", configurable=True, default_value="/dev/ttyUSB0", description="Serial device"),
+    Property.Number(label="Baudrate", configurable=True, default_value=4800, description="Serial baudrate, 8N1"),
+    Property.Number(label="Slave ID", configurable=True, default_value=1, description="Modbus address"),
+    Property.Number(label="Register Address", configurable=True, default_value=0, description="Zero-based register address"),
+    Property.Number(label="Max Value", configurable=True, default_value=4095, description="Register value at 100 percent"),
 ])
 class GPIOModbusActor(CBPiActor):
-
     def __init__(self, cbpi, id, props):
-        super(GPIOModbusActor, self).__init__(cbpi, id, props)
+        super().__init__(cbpi, id, props)
         self.bus = None
         self.power = 0
         self.state = False
-        self._starting = False
+        self._stopping = False
         self._dirty = asyncio.Event()
+        self._io_lock = asyncio.Lock()
+        self._generation = 0
+        self._starting = False
         self.gpio = None
-        self.serial_port = None
-        self.baudrate = 4800
-        self.slave_id = 1
-        self.register = 0
-        self.max_value = 4095
 
-    # ----- сохранение / загрузка мощности -----------------------------------
-    def _power_file(self):
-        cf = getattr(self.cbpi, "config_folder", None)
-        try:
-            return cf.get_file_path(POWER_FILE_NAME)
-        except Exception:
-            return os.path.join("./config", POWER_FILE_NAME)
+    def _configure(self):
+        self.serial_port = self.props.get("Serial Port", "/dev/ttyUSB0")
+        self.baudrate = int(self.props.get("Baudrate", 4800))
+        self.slave_id = int(self.props.get("Slave ID", 1))
+        self.register = int(self.props.get("Register Address", 0))
+        self.max_value = int(self.props.get("Max Value", 4095))
+        if not 1 <= self.slave_id <= 247:
+            raise ValueError("Slave ID must be 1..247")
+        if not 0 <= self.register <= 65535:
+            raise ValueError("Register Address must be 0..65535")
+        if not 1 <= self.max_value <= 65535:
+            raise ValueError("Max Value must be 1..65535")
+        if ModbusSerialClient is None:
+            raise RuntimeError("pymodbus is not installed")
+        self.bus = _get_bus(self.serial_port, self.baudrate)
 
-    def _load_saved_power(self):
-        try:
-            with open(self._power_file(), "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if str(self.id) in data:
-                return _clamp_power(data[str(self.id)])
-        except FileNotFoundError:
-            pass
-        except Exception as e:
-            logger.warning(f"GPIOModbusActor {self.id}: cannot read saved power: {e}")
-        return FIRST_START_POWER
-
-    def _save_power(self):
-        path = self._power_file()
-        try:
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except Exception:
-                data = {}
-            data[str(self.id)] = self.power
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
-            os.replace(tmp, path)
-        except Exception as e:
-            logger.warning(f"GPIOModbusActor {self.id}: cannot save power: {e}")
-
-    # ----- Modbus -----------------------------------------------------------
     def _current_value(self):
-        output_power = self.power if (self.state or self._starting) else 0
-        return int((output_power / 100.0) * self.max_value)
+        enabled = (self.state or self._starting) and not self._stopping
+        return int(self.power * self.max_value / 100) if enabled else 0
 
-    async def _apply_output(self, force=True):
-        if self.bus is None:
-            return False
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, self.bus.write, self.slave_id, self.register, self._current_value, force
-        )
+    async def _apply_output(self, force=True, value_fn=None):
+        async with self._io_lock:
+            bus = self.bus
+            if bus is None:
+                return False
+            return await asyncio.get_running_loop().run_in_executor(
+                None, bus.write, self.slave_id, self.register,
+                value_fn if value_fn is not None else self._current_value, force)
 
-    async def on_start(self):
-        self.power = self._load_saved_power()
+    async def _update(self):
         try:
             await self.cbpi.actor.actor_update(self.id, self.power)
         except Exception:
-            pass
-        try:
-            self.gpio = int(self.props.get("GPIO", 17))
-            GPIO.setup(self.gpio, GPIO.OUT)
-            GPIO.output(self.gpio, GPIO.LOW)
-
-            self.serial_port = self.props.get("Serial Port", "/dev/ttyUSB0")
-            self.baudrate = int(self.props.get("Baudrate", 4800))
-            self.slave_id = int(self.props.get("Slave ID", 1))
-            self.register = int(self.props.get("Register Address", 0))
-            self.max_value = int(self.props.get("Max Value", 4095))
-
-            if ModbusSerialClient is None:
-                logger.error("Cannot initialize Modbus: pymodbus library is missing")
-                return
-
-            self.bus = _get_bus(self.serial_port, self.baudrate)
-            logger.info(f"GPIOModbusActor {self.id}: port {self.serial_port}, slave {self.slave_id}, register {self.register}")
-            self._dirty.set()
-        except Exception as e:
-            logger.error(f"Error initializing GPIOModbusActor {self.id}: {e}")
-
-    async def on(self, power=None, output=None):
-        """ВКЛЮЧЕНИЕ: пишем сохранённую мощность, реле замыкаем только после успешной записи (Fail-Safe)."""
-        self.power = _clamp_power(self.power)
-        self._starting = True
-        try:
-            success = await self._apply_output(force=True)
-        finally:
-            self._starting = False
-
-        if success:
-            GPIO.output(self.gpio, GPIO.HIGH)
-            logger.info(f"GPIOModbusActor {self.id} ON - GPIO {self.gpio} (HIGH) - Power {self.power}%")
-            self.state = True
-            await self.cbpi.actor.actor_update(self.id, self.power)
-            self._dirty.set()
-        else:
-            logger.warning(f"GPIOModbusActor {self.id}: Modbus write FAILED. GPIO NOT closed for safety!")
-
-    async def off(self):
-        """ВЫКЛЮЧЕНИЕ: реле размыкается сразу, 0 в регистр уходит в фоне."""
-        logger.info(f"GPIOModbusActor {self.id} OFF - GPIO {self.gpio} (LOW)")
-        if self.gpio is not None:
-            GPIO.output(self.gpio, GPIO.LOW)
-        self.state = False
-        await self.cbpi.actor.actor_update(self.id, self.power)
-        self._dirty.set()
+            logger.exception("Actor %s: UI update failed", self.id)
 
     async def set_power(self, power):
-        """Обновление мощности без изменения ВКЛ/ВЫКЛ. Запись в Modbus идёт в фоне."""
         self.power = _clamp_power(power)
-        self._save_power()
-        await self.cbpi.actor.actor_update(self.id, self.power)
-        if self.state:
-            self._dirty.set()
-
-    @action(key="Set Power", parameters=[Property.Number(label="Power", configurable=True, description="Power Setting [0-100]")])
-    async def setpower(self, Power=0, **kwargs):
-        await self.set_power(Power)
+        self._persist_power()
+        self._dirty.set()
+        await self._update()
 
     def get_state(self):
         return self.state
 
+    @action(key="Set Power", parameters=[Property.Number(label="Power", configurable=True, description="Power [0-100]")])
+    async def setpower(self, Power=0, **kwargs):
+        await self.set_power(Power)
+
     async def run(self):
-        while self.running:
+        while self.running and not self._stopping:
             try:
                 await asyncio.wait_for(self._dirty.wait(), timeout=REFRESH_SEC)
                 self._dirty.clear()
                 force = True
             except asyncio.TimeoutError:
                 force = False
+            if self._stopping:
+                break
             try:
                 await self._apply_output(force=force)
-            except Exception as e:
-                logger.warning(f"GPIOModbusActor {self.id}: write error: {e}")
+            except Exception:
+                logger.exception("Actor %s: background write failed", self.id)
+
+    async def _shutdown_bus(self):
+        async with self._io_lock:
+            bus = self.bus
+            self.bus = None
+            if bus is None:
+                return
+            try:
+                ok = await asyncio.get_running_loop().run_in_executor(
+                    None, bus.write, self.slave_id, self.register, lambda: 0, True)
+                if not ok:
+                    logger.error("Actor %s: shutdown zero NOT confirmed", self.id)
+            finally:
+                await asyncio.get_running_loop().run_in_executor(None, _release_bus, bus)
+
+    def _power_file(self):
+        folder = getattr(self.cbpi, "config_folder", None)
+        if folder is not None and hasattr(folder, "get_file_path"):
+            return Path(folder.get_file_path(POWER_FILE_NAME))
+        return Path("./config") / POWER_FILE_NAME
+
+    def _load_power(self):
+        try:
+            data = json.loads(self._power_file().read_text(encoding="utf-8"))
+            return _clamp_power(data.get(str(self.id), 0))
+        except FileNotFoundError:
+            return 0
+        except Exception:
+            logger.exception("Actor %s: saved power could not be loaded", self.id)
+            return 0
+
+    def _persist_power(self):
+        try:
+            path = self._power_file()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("Invalid power file")
+            except FileNotFoundError:
+                data = {}
+            data[str(self.id)] = self.power
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception:
+            logger.exception("Actor %s: power was not saved", self.id)
+
+    def _gpio_low(self):
+        if GPIO is not None and self.gpio is not None:
+            GPIO.output(self.gpio, GPIO.LOW)
+
+    async def on_start(self):
+        try:
+            if GPIO is None:
+                raise RuntimeError("RPi.GPIO is unavailable")
+            if GPIO.getmode() is None:
+                GPIO.setmode(GPIO.BCM)
+            if GPIO.getmode() != GPIO.BCM:
+                raise RuntimeError("GPIO numbering must be BCM")
+            pin = int(self.props.get("GPIO", 17))
+            if not 2 <= pin <= 27:
+                raise ValueError("GPIO must be 2..27")
+            GPIO.setup(pin, GPIO.OUT, initial=GPIO.LOW)
+            self.gpio = pin
+            self.power = self._load_power()
+            self._configure()
+            self._dirty.set()
+            await self._update()
+        except Exception:
+            self._gpio_low()
+            logger.exception("GPIOModbusActor %s: initialization failed", self.id)
+
+    async def on(self, power=None, output=None):
+        if self._stopping or self.bus is None or self.gpio is None:
+            logger.error("GPIOModbusActor %s: cannot switch on", self.id)
+            return
+        if power is not None:
+            self.power = _clamp_power(power)
+            self._persist_power()
+        self._generation += 1
+        generation = self._generation
+        self.state = False
+        self._starting = True
+        self._gpio_low()
+
+        def start_value():
+            if self._stopping or generation != self._generation:
+                return None
+            return int(self.power * self.max_value / 100)
+
+        try:
+            success = await self._apply_output(force=True, value_fn=start_value)
+        except asyncio.CancelledError:
+            if generation == self._generation:
+                self._generation += 1
+                self._starting = False
+                self.state = False
+                self._gpio_low()
+                self._dirty.set()
+            raise
+        except Exception:
+            success = False
+            logger.exception("Actor %s: start failed", self.id)
+
+        if generation != self._generation or self._stopping:
+            return
+        self._starting = False
+        if success:
+            try:
+                GPIO.output(self.gpio, GPIO.HIGH)
+                self.state = True
+            except Exception:
+                self.state = False
+                self._gpio_low()
+                logger.exception("Actor %s: GPIO enable failed", self.id)
+        else:
+            self.state = False
+            self._gpio_low()
+            logger.error("Actor %s: start refused, Modbus write not confirmed", self.id)
+        self._dirty.set()
+        await self._update()
+
+    async def off(self):
+        self._generation += 1
+        self._starting = False
+        self.state = False
+        self._gpio_low()
+        self._dirty.set()
+        await self._update()
 
     async def on_stop(self):
-        logger.info(f"GPIOModbusActor {self.id} on_stop triggered")
-        if self.gpio is not None:
-            GPIO.output(self.gpio, GPIO.LOW)
-        self.state = False
+        self._stopping = True
+        self._generation += 1
         self._starting = False
-
-        if self.bus is not None:
-            try:
-                loop = asyncio.get_running_loop()
-                await loop.run_in_executor(None, self.bus.write, self.slave_id, self.register, (lambda: 0), True)
-                logger.info(f"GPIOModbusActor {self.id}: Modbus forced to 0 on stop")
-            except Exception as e:
-                logger.warning(f"Failed to write 0 on stop: {e}")
-            _release_bus(self.bus)
-            self.bus = None
+        self.state = False
+        self._gpio_low()
+        self._dirty.set()
+        await self._shutdown_bus()
 
 
 def setup(cbpi):
     cbpi.plugin.register("GPIOModbusActor", GPIOModbusActor)
-    logger.info("GPIOModbusActor plugin loaded")
